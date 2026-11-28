@@ -1,0 +1,26 @@
+{
+  "name": "character-forge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A video-game-style character creator that generates characters with OpenAI image models, guided by your own reference categories.",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c yellow,cyan \"node --watch server/index.js\" \"vite\"",
+    "build": "vite build",
+    "start": "vite build && node server/index.js",
+    "serve": "node server/index.js",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=18.18" },
+  "dependencies": {
+    "express": "^5.3.0",
+    "multer": "^2.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.3.0",
+    "concurrently": "^9.2.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.4.0"
+  }
+}
