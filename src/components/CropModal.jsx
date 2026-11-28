@@ -8,8 +8,8 @@ const MIN = 0.02; // minimum crop size, as a fraction of the image
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 export default function CropModal({ cat, img, categories, onClose, onSaved, notify }) {
-  const others = categories.filter((c) => c.id !== cat.id);
-  const [target, setTarget] = useState((others[0] || cat).id);
+  // Defaults to the category you're in; pick more to save the crop to several.
+  const [targets, setTargets] = useState([cat.id]);
   const [rect, setRect] = useState(null); // fractions of the image; null = whole image
   const [square, setSquare] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -99,9 +99,11 @@ export default function CropModal({ cat, img, categories, onClose, onSaved, noti
       const base = (img.originalName || 'image').replace(/\.[^.]+$/, '');
       fd.append('images', blob, `${base}-crop.png`);
       fd.append('source', JSON.stringify({ categoryId: cat.id, imageId: img.id, crop: { x: sx, y: sy, w: sw, h: sh } }));
-      const updated = await api.post(`/api/categories/${target}/images`, fd);
-      onSaved(updated);
-      notify(`Crop saved to "${updated.name}".`, 'success');
+      fd.append('categoryIds', JSON.stringify(targets));
+      const r = await api.post('/api/images', fd);
+      onSaved(r.categories);
+      const names = categories.filter((c) => targets.includes(c.id)).map((c) => c.name);
+      notify(`Crop saved to ${names.join(', ')}.`, 'success');
       onClose();
     } catch (e) {
       notify(e.message, 'error');
@@ -136,17 +138,20 @@ export default function CropModal({ cat, img, categories, onClose, onSaved, noti
         <div className="modal-side">
           <h3>Crop into a category</h3>
           <p className="muted small">Drag on the image to select a region, for example just the mouth. Drag the box to move it and its corner to resize. With no selection, the whole image is copied.</p>
-          <label className="field">
+          <div className="field">
             <span className="field-label">Save crop to</span>
-            <select className="input" value={target} onChange={(e) => setTarget(e.target.value)}>
+            <div className="chips">
               {categories.map((c) => (
-                <option key={c.id} value={c.id}>
+                <button
+                  key={c.id}
+                  className={'chip' + (targets.includes(c.id) ? ' on' : '')}
+                  onClick={() => setTargets((t) => (t.includes(c.id) ? t.filter((i) => i !== c.id) : [...t, c.id]))}
+                >
                   {c.name}
-                  {c.id === cat.id ? ' (this category)' : ''}
-                </option>
+                </button>
               ))}
-            </select>
-          </label>
+            </div>
+          </div>
           <div className="field">
             <span className="field-label">Shape</span>
             <div className="seg">
@@ -171,7 +176,7 @@ export default function CropModal({ cat, img, categories, onClose, onSaved, noti
           </div>
           <div className="muted small">{px}</div>
           <div className="modal-actions">
-            <button className="btn primary" disabled={saving} onClick={save}>
+            <button className="btn primary" disabled={saving || !targets.length} onClick={save}>
               {saving ? 'Saving…' : 'Save crop'}
             </button>
             <button className="btn ghost" onClick={onClose}>

@@ -72,8 +72,11 @@ export function buildPrompt(attributes, groups, base = null) {
     if (!g.count) continue;
     const range = g.count === 1 ? `Image ${index}` : `Images ${index}-${index + g.count - 1}`;
     const useCase = (g.category.useCase || '').trim() || `Use as reference for ${g.category.name}.`;
+    const sheet = g.sheetOf
+      ? ` This image is a contact sheet: a grid of ${g.sheetOf} separate example images for this category. Treat each tile as its own example; do not reproduce the grid.`
+      : '';
     refLines.push(
-      `${range}: reference category "${g.category.name}". Purpose: ${useCase} ${STRENGTH_TEXT[g.strength] || STRENGTH_TEXT.balanced}`
+      `${range}: reference category "${g.category.name}".${sheet} Purpose: ${useCase} ${STRENGTH_TEXT[g.strength] || STRENGTH_TEXT.balanced}`
     );
     index += g.count;
   }

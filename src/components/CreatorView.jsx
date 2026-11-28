@@ -76,8 +76,9 @@ export function buildRequest(draft, categories) {
     const valid = new Set(cat.images.map((i) => i.id));
     const imageIds = (sel.imageIds || []).filter((id) => valid.has(id));
     if (!imageIds.length) continue;
-    references.push({ categoryId: cat.id, imageIds, strength: sel.strength || cat.defaultStrength });
-    count += imageIds.length;
+    const combine = Boolean(sel.combine) && imageIds.length > 1;
+    references.push({ categoryId: cat.id, imageIds, strength: sel.strength || cat.defaultStrength, combine });
+    count += combine ? 1 : imageIds.length;
   }
   return {
     body: {
@@ -101,7 +102,7 @@ function useElapsed(running) {
   return s;
 }
 
-export default function CreatorView({ categories, characters, settings, draft, setDraft, onGenerated, notify, goTo, focusToken }) {
+export default function CreatorView({ categories, characters, settings, draft, setDraft, onGenerated, notify, goTo, focusToken, stageCleared, setStageCleared }) {
   const focusId = focusToken ? focusToken.split(':')[0] : null;
   const [section, setSection] = useState('identity');
   const [busy, setBusy] = useState(null); // null | 'generate' | 'more'
@@ -124,6 +125,7 @@ export default function CreatorView({ categories, characters, settings, draft, s
   // Opening a character from the gallery puts it on the stage.
   useEffect(() => {
     if (focusId) {
+      setStageCleared(false);
       setResults(null);
       setActive(0);
     }
@@ -140,7 +142,7 @@ export default function CreatorView({ categories, characters, settings, draft, s
     return () => clearTimeout(t);
   }, [showPrompt, body]);
 
-  const shown = results || (focusChar ? [focusChar] : characters[0] ? [characters[0]] : null);
+  const shown = results || (stageCleared ? null : focusChar ? [focusChar] : characters[0] ? [characters[0]] : null);
   const current = shown?.[Math.min(active, shown.length - 1)];
 
   // Generate: a fresh interpretation of the brief + active references. The
@@ -158,6 +160,7 @@ export default function CreatorView({ categories, characters, settings, draft, s
       const created = await api.post('/api/generate', req);
       setResults(created);
       setActive(0);
+      setStageCleared(false);
       onGenerated(created);
       notify(created.length > 1 ? `Generated ${created.length} characters.` : 'Character generated.', 'success');
     } catch (e) {
@@ -284,6 +287,7 @@ export default function CreatorView({ categories, characters, settings, draft, s
             <div className="stage-empty">
               <div className="silhouette" />
               <p>Your character appears here</p>
+              {stageCleared && <p className="muted small">Stage cleared. Nothing from earlier pictures will be sent.</p>}
             </div>
           )}
           {busy && (
@@ -378,6 +382,18 @@ export default function CreatorView({ categories, characters, settings, draft, s
           </button>
         </div>
         <div className="tweak-row">
+          <button
+            className="btn ghost small"
+            disabled={!current || Boolean(busy)}
+            onClick={() => {
+              setResults(null);
+              setStageCleared(true);
+              setTweak('');
+            }}
+            title="Clear the picture on stage so nothing carries over. Generate never uses it anyway; this only resets what More Like This builds on."
+          >
+            Clear stage
+          </button>
           <input
             className="input"
             value={tweak}

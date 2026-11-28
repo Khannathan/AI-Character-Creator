@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import * as store from './store.js';
 import { buildPrompt, MAX_IMAGES } from './prompt.js';
 import { generateImages, checkKey } from './openai.js';
+import { makeContactSheet } from './sheet.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5174);
@@ -42,6 +43,46 @@ if (!db.categories.length && !db.characters.length) {
     db.categories.push({ id: store.newId(), ...c, images: [], createdAt: Date.now() });
   }
   await store.save();
+}
+
+// Reference images live in a shared pool (data/refs/library). A category's
+// `images` list links to pool images, so one upload can belong to several
+// categories. Older data stored files per category; migrate those paths.
+let migrated = false;
+for (const c of db.categories) {
+  for (const im of c.images) {
+    if (!im.file.includes('/')) {
+      im.file = `${c.id}/${im.file}`;
+      migrated = true;
+    }
+  }
+}
+if (migrated) await store.save();
+
+const LIB = 'library';
+await fs.mkdir(path.join(store.REFS_DIR, LIB), { recursive: true });
+const refPath = (im) => path.join(store.REFS_DIR, im.file);
+
+// Delete image files that no category links to any more.
+async function collectGarbage(files) {
+  const used = new Set(db.categories.flatMap((c) => c.images.map((i) => i.file)));
+  for (const f of files) if (!used.has(f)) await fs.rm(path.join(store.REFS_DIR, f), { force: true });
+}
+
+function findImage(imageId) {
+  for (const c of db.categories) {
+    const im = c.images.find((i) => i.id === imageId);
+    if (im) return im;
+  }
+  return null;
+}
+
+function parseJson(v, fallback) {
+  try {
+    return v ? JSON.parse(v) : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 const app = express();
@@ -125,47 +166,61 @@ app.put('/api/categories/:id', async (req, res) => {
 app.delete('/api/categories/:id', async (req, res) => {
   const i = db.categories.findIndex((c) => c.id === req.params.id);
   if (i < 0) return res.status(404).json({ error: 'Category not found.' });
-  db.categories.splice(i, 1);
-  await fs.rm(path.join(store.REFS_DIR, req.params.id), { recursive: true, force: true });
+  const [cat] = db.categories.splice(i, 1);
+  await collectGarbage(cat.images.map((im) => im.file));
   await store.save();
   res.json({ ok: true });
 });
 
-app.post('/api/categories/:id/images', upload.array('images', 50), async (req, res) => {
-  const cat = findCategory(req.params.id);
-  if (!cat) return res.status(404).json({ error: 'Category not found.' });
+// Upload images into one or more categories at once.
+// multipart: images[], categoryIds (JSON array), source (JSON, for crops)
+app.post('/api/images', upload.array('images', 50), async (req, res) => {
+  const ids = parseJson(req.body?.categoryIds, []);
+  const cats = (Array.isArray(ids) ? ids : []).map(findCategory).filter(Boolean);
+  if (!cats.length) return res.status(400).json({ error: 'Choose at least one category.' });
   if (!req.files?.length) return res.status(400).json({ error: 'Upload PNG, JPEG or WebP images.' });
-  const dir = path.join(store.REFS_DIR, cat.id);
-  await fs.mkdir(dir, { recursive: true });
-  // Optional provenance when the image is a crop of another reference.
-  let source = null;
-  try {
-    const s = req.body?.source ? JSON.parse(req.body.source) : null;
-    if (s && typeof s.categoryId === 'string' && typeof s.imageId === 'string') {
-      source = { categoryId: s.categoryId, imageId: s.imageId, crop: s.crop && typeof s.crop === 'object' ? s.crop : null };
-    }
-  } catch {}
+  const s = parseJson(req.body?.source, null);
+  const source =
+    s && typeof s.imageId === 'string' ? { imageId: s.imageId, crop: s.crop && typeof s.crop === 'object' ? s.crop : null } : null;
+  const added = [];
   for (const f of req.files) {
     const id = store.newId();
-    const file = id + EXT[f.mimetype];
-    await fs.writeFile(path.join(dir, file), f.buffer);
+    const file = `${LIB}/${id}${EXT[f.mimetype]}`;
+    await fs.writeFile(path.join(store.REFS_DIR, file), f.buffer);
     const img = { id, file, originalName: clean(f.originalname, 200), addedAt: Date.now() };
     if (source) img.source = source;
-    cat.images.push(img);
+    for (const c of cats) c.images.push({ ...img });
+    added.push(img);
   }
   await store.save();
-  res.json(cat);
+  res.json({ categories: db.categories, added });
 });
 
+// Set exactly which categories an existing image belongs to.
+app.put('/api/images/:imageId/categories', async (req, res) => {
+  const img = findImage(req.params.imageId);
+  if (!img) return res.status(404).json({ error: 'Image not found.' });
+  const want = new Set(Array.isArray(req.body.categoryIds) ? req.body.categoryIds : []);
+  for (const c of db.categories) {
+    const has = c.images.some((i) => i.id === img.id);
+    if (want.has(c.id) && !has) c.images.push({ ...img });
+    if (!want.has(c.id) && has) c.images = c.images.filter((i) => i.id !== img.id);
+  }
+  await collectGarbage([img.file]);
+  await store.save();
+  res.json({ categories: db.categories });
+});
+
+// Remove an image from one category (the file is kept while others use it).
 app.delete('/api/categories/:id/images/:imageId', async (req, res) => {
   const cat = findCategory(req.params.id);
   if (!cat) return res.status(404).json({ error: 'Category not found.' });
-  const i = cat.images.findIndex((im) => im.id === req.params.imageId);
-  if (i < 0) return res.status(404).json({ error: 'Image not found.' });
-  const [img] = cat.images.splice(i, 1);
-  await fs.rm(path.join(store.REFS_DIR, cat.id, img.file), { force: true });
+  const img = cat.images.find((im) => im.id === req.params.imageId);
+  if (!img) return res.status(404).json({ error: 'Image not found.' });
+  cat.images = cat.images.filter((im) => im.id !== img.id);
+  await collectGarbage([img.file]);
   await store.save();
-  res.json(cat);
+  res.json({ categories: db.categories });
 });
 
 // ---------- characters ----------
@@ -189,7 +244,7 @@ app.delete('/api/characters/:id', async (req, res) => {
 });
 
 // Resolves the request into ordered image paths + prompt. Shared by preview and generate.
-function planGeneration(body) {
+async function planGeneration(body) {
   const attributes = body.attributes && typeof body.attributes === 'object' ? body.attributes : {};
   const groups = [];
   const imagePaths = [];
@@ -210,9 +265,16 @@ function planGeneration(body) {
     const imgs = cat.images.filter((im) => ids.has(im.id));
     if (!imgs.length) continue;
     const strength = STRENGTHS.includes(r.strength) ? r.strength : cat.defaultStrength;
-    groups.push({ category: cat, strength, count: imgs.length });
-    for (const im of imgs) imagePaths.push(path.join(store.REFS_DIR, cat.id, im.file));
-    usedRefs.push({ categoryId: cat.id, categoryName: cat.name, strength, imageIds: imgs.map((i) => i.id) });
+    const combine = Boolean(r.combine) && imgs.length > 1;
+    if (combine) {
+      // Tile the category's images into one contact sheet, costing one slot.
+      imagePaths.push(await makeContactSheet(imgs.map(refPath), path.join(store.DATA_DIR, 'sheets'), body.dryRun));
+      groups.push({ category: cat, strength, count: 1, sheetOf: imgs.length });
+    } else {
+      for (const im of imgs) imagePaths.push(refPath(im));
+      groups.push({ category: cat, strength, count: imgs.length });
+    }
+    usedRefs.push({ categoryId: cat.id, categoryName: cat.name, strength, combine, imageIds: imgs.map((i) => i.id) });
   }
 
   if (imagePaths.length > MAX_IMAGES) {
@@ -225,9 +287,9 @@ function planGeneration(body) {
   return { attributes, prompt, imagePaths, usedRefs };
 }
 
-app.post('/api/prompt-preview', (req, res) => {
+app.post('/api/prompt-preview', async (req, res) => {
   try {
-    const { prompt, imagePaths } = planGeneration(req.body);
+    const { prompt, imagePaths } = await planGeneration({ ...req.body, dryRun: true });
     res.json({ prompt, imageCount: imagePaths.length });
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message });
@@ -237,7 +299,7 @@ app.post('/api/prompt-preview', (req, res) => {
 app.post('/api/generate', async (req, res) => {
   try {
     const settings = await store.getSettings();
-    const { attributes, prompt, imagePaths, usedRefs } = planGeneration(req.body);
+    const { attributes, prompt, imagePaths, usedRefs } = await planGeneration(req.body);
     const model = clean(req.body.model || settings.model, 100);
     const size = clean(req.body.size || settings.size, 20);
     const quality = clean(req.body.quality || settings.quality, 20);

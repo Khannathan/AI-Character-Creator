@@ -52,6 +52,7 @@ export default function ReferenceLayers({ categories, draft, setDraft, count, ma
           const on = Boolean(sel.enabled);
           const selected = new Set(sel.imageIds || []);
           const nSel = cat.images.filter((i) => selected.has(i.id)).length;
+          const combined = Boolean(sel.combine) && nSel > 1;
           return (
             <div key={cat.id} className={'layer' + (on ? ' on' : '')} style={{ '--cat': cat.color }}>
               <div className="layer-head">
@@ -64,7 +65,7 @@ export default function ReferenceLayers({ categories, draft, setDraft, count, ma
                     {cat.useCase || 'No use case written yet'}
                   </div>
                 </div>
-                {on && <span className="layer-count">{nSel}</span>}
+                {on && <span className="layer-count" title={combined ? `${nSel} images combined into 1 sheet` : ''}>{combined ? `${nSel}→1` : nSel}</span>}
               </div>
 
               {cat.images.length === 0 ? (
@@ -98,6 +99,10 @@ export default function ReferenceLayers({ categories, draft, setDraft, count, ma
                       <button className="link" onClick={() => setSel(cat, { imageIds: [] })}>
                         None
                       </button>
+                      <label className="combine" title="Tile the selected images into one grid image, so this category uses 1 of the 16 slots. Each tile is lower resolution, which suits style and shape more than fine detail.">
+                        <input type="checkbox" checked={Boolean(sel.combine)} onChange={(e) => setSel(cat, { combine: e.target.checked })} />
+                        Combine into one sheet
+                      </label>
                     </div>
                   </>
                 )

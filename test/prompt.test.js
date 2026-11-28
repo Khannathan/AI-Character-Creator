@@ -28,3 +28,12 @@ test('sliders map to words and blanks are skipped', () => {
   const lines = describeCharacter({ build: 100, height: 0, hair: '  ', name: 'A' });
   assert.deepEqual(lines, ['- Name: A', '- Build: massive and heavy-set', '- Height: very short']);
 });
+
+test('a combined category is one image described as a contact sheet', () => {
+  const p = buildPrompt({}, [
+    { category: face, strength: 'balanced', count: 1, sheetOf: 4 },
+    { category: lips, strength: 'balanced', count: 2 },
+  ]);
+  assert.match(p, /Image 1: reference category "Face Shape"\. This image is a contact sheet: a grid of 4 separate example images/);
+  assert.match(p, /Images 2-3: reference category "Lip Shape"/);
+});

@@ -55,6 +55,7 @@ export default function App() {
   const updateCategory = (cat) => setCategories((cs) => cs.map((c) => (c.id === cat.id ? cat : c)));
 
   const [focusId, setFocusId] = useState(null);
+  const [stageCleared, setStageCleared] = useState(false);
 
   // Gallery actions: put a character on the stage (so More Like This can use
   // it), optionally restoring the brief and reference selections it came from.
@@ -108,6 +109,8 @@ export default function App() {
             notify={notify}
             goTo={setTab}
             focusToken={focusId}
+            stageCleared={stageCleared}
+            setStageCleared={setStageCleared}
           />
         )}
         {tab === 'references' && (

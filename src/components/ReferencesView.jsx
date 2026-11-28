@@ -11,8 +11,40 @@ const EXAMPLES = [
   'Use as the exact design of the sword the character holds.',
 ];
 
-function CategoryEditor({ cat, categories, updateCategory, onDelete, notify }) {
+// Popover listing every category with a checkbox; one image can be in many.
+function MembershipMenu({ img, categories, onChange, onClose }) {
+  const inCats = new Set(categories.filter((c) => c.images.some((i) => i.id === img.id)).map((c) => c.id));
+  return (
+    <div className="member-menu" onClick={(e) => e.stopPropagation()}>
+      <div className="member-title">Use this image in</div>
+      {categories.map((c) => (
+        <label key={c.id} className="member-row" style={{ '--cat': c.color }}>
+          <input
+            type="checkbox"
+            checked={inCats.has(c.id)}
+            disabled={inCats.has(c.id) && inCats.size === 1}
+            title={inCats.has(c.id) && inCats.size === 1 ? 'An image needs at least one category. Use ✕ to delete it.' : ''}
+            onChange={(e) => {
+              const next = new Set(inCats);
+              e.target.checked ? next.add(c.id) : next.delete(c.id);
+              onChange([...next]);
+            }}
+          />
+          <span className="cat-dot" />
+          {c.name}
+        </label>
+      ))}
+      <button className="btn small" onClick={onClose}>
+        Done
+      </button>
+    </div>
+  );
+}
+
+function CategoryEditor({ cat, categories, setCategories, updateCategory, onDelete, notify }) {
   const [cropping, setCropping] = useState(null);
+  const [menuFor, setMenuFor] = useState(null);
+  const [alsoIds, setAlsoIds] = useState([]); // extra categories for new uploads
   const [form, setForm] = useState({ name: cat.name, useCase: cat.useCase, color: cat.color, defaultStrength: cat.defaultStrength });
   const [uploading, setUploading] = useState(false);
   const [drag, setDrag] = useState(false);
@@ -41,8 +73,11 @@ function CategoryEditor({ cat, categories, updateCategory, onDelete, notify }) {
     list.forEach((f) => fd.append('images', f));
     setUploading(true);
     try {
-      updateCategory(await api.post(`/api/categories/${cat.id}/images`, fd));
-      notify(`Added ${list.length} image${list.length > 1 ? 's' : ''}.`, 'success');
+      fd.append('categoryIds', JSON.stringify([cat.id, ...alsoIds.filter((id) => id !== cat.id)]));
+      const r = await api.post('/api/images', fd);
+      setCategories(r.categories);
+      const extra = alsoIds.length ? ` to ${alsoIds.length + 1} categories` : '';
+      notify(`Added ${list.length} image${list.length > 1 ? 's' : ''}${extra}.`, 'success');
     } catch (e) {
       notify(e.message, 'error');
     } finally {
@@ -50,9 +85,19 @@ function CategoryEditor({ cat, categories, updateCategory, onDelete, notify }) {
     }
   };
 
+  const setMembership = async (img, categoryIds) => {
+    try {
+      setCategories((await api.put(`/api/images/${img.id}/categories`, { categoryIds })).categories);
+    } catch (e) {
+      notify(e.message, 'error');
+    }
+  };
+
+  const memberCount = (img) => categories.filter((c) => c.images.some((i) => i.id === img.id)).length;
+
   const removeImage = async (img) => {
     try {
-      updateCategory(await api.del(`/api/categories/${cat.id}/images/${img.id}`));
+      setCategories((await api.del(`/api/categories/${cat.id}/images/${img.id}`)).categories);
     } catch (e) {
       notify(e.message, 'error');
     }
@@ -108,6 +153,25 @@ function CategoryEditor({ cat, categories, updateCategory, onDelete, notify }) {
         </button>
       </div>
 
+      {categories.length > 1 && (
+        <div className="field">
+          <span className="field-label">New uploads also go to</span>
+          <div className="chips">
+            {categories
+              .filter((c) => c.id !== cat.id)
+              .map((c) => (
+                <button
+                  key={c.id}
+                  className={'chip' + (alsoIds.includes(c.id) ? ' on' : '')}
+                  onClick={() => setAlsoIds((ids) => (ids.includes(c.id) ? ids.filter((i) => i !== c.id) : [...ids, c.id]))}
+                >
+                  {c.name}
+                </button>
+              ))}
+          </div>
+        </div>
+      )}
+
       <div
         className={'dropzone' + (drag ? ' drag' : '')}
         onDragOver={(e) => {
@@ -136,13 +200,23 @@ function CategoryEditor({ cat, categories, updateCategory, onDelete, notify }) {
             <button className="ref-crop" onClick={() => setCropping(img)} title="Crop a region into a category">
               ✂ Crop
             </button>
+            <button className="ref-cats" onClick={() => setMenuFor(menuFor === img.id ? null : img.id)} title="Choose which categories use this image">
+              {memberCount(img) > 1 ? `In ${memberCount(img)} categories` : 'Categories'}
+            </button>
             {img.source && <span className="ref-badge" title="Cropped from another reference">crop</span>}
+            {menuFor === img.id && (
+              <MembershipMenu img={img} categories={categories} onChange={(ids) => setMembership(img, ids)} onClose={() => setMenuFor(null)} />
+            )}
           </div>
         ))}
       </div>
-      {cat.images.length > 0 && <p className="field-hint">Tip: use ✂ Crop to save just part of an image (a mouth, an armor texture) into another category.</p>}
+      {cat.images.length > 0 && (
+        <p className="field-hint">
+          Tips: use ✂ Crop to save just part of an image (a mouth, an armor texture). Use Categories to put the same image in several categories without uploading it again. Removing it here keeps it in the others.
+        </p>
+      )}
       {cropping && (
-        <CropModal cat={cat} img={cropping} categories={categories} onClose={() => setCropping(null)} onSaved={updateCategory} notify={notify} />
+        <CropModal cat={cat} img={cropping} categories={categories} onClose={() => setCropping(null)} onSaved={setCategories} notify={notify} />
       )}
     </div>
   );
@@ -170,7 +244,7 @@ export default function ReferencesView({ categories, setCategories, updateCatego
   };
 
   const remove = async (cat) => {
-    if (!confirm(`Delete "${cat.name}" and its ${cat.images.length} images?`)) return;
+    if (!confirm(`Delete "${cat.name}"? Images that are only in this category will be deleted too.`)) return;
     try {
       await api.del(`/api/categories/${cat.id}`);
       setCategories((cs) => cs.filter((c) => c.id !== cat.id));
@@ -204,7 +278,7 @@ export default function ReferencesView({ categories, setCategories, updateCatego
       </aside>
       <section className="panel cat-editor">
         {selected ? (
-          <CategoryEditor key={selected.id} cat={selected} categories={categories} updateCategory={updateCategory} onDelete={remove} notify={notify} />
+          <CategoryEditor key={selected.id} cat={selected} categories={categories} setCategories={setCategories} updateCategory={updateCategory} onDelete={remove} notify={notify} />
         ) : (
           <div className="empty-note">Create a category to start adding reference images.</div>
         )}

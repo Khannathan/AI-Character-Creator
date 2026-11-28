@@ -19,5 +19,5 @@ export const api = {
   del: (u) => request('DELETE', u),
 };
 
-export const refUrl = (cat, img) => `/files/refs/${cat.id}/${img.file}`;
+export const refUrl = (_cat, img) => `/files/refs/${img.file}`;
 export const charUrl = (ch) => `/files/characters/${ch.file}`;
