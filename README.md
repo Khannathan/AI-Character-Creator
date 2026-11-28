@@ -61,6 +61,7 @@ The `data` folder is git-ignored. Your key is only sent to OpenAI, from the loca
 
 ## Troubleshooting
 
+- **Windows: "running scripts is disabled on this system"** when running `npm`: use `npm.cmd install` / `npm.cmd start`, or run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once in PowerShell.
 - **"organization must be verified"**: OpenAI requires organization verification for gpt-image models. Do it in the OpenAI dashboard under Settings → Organization.
 - **Model not found**: change the model in Settings (for example `gpt-image-1`).
 - **`input_fidelity` rejected**: set Reference fidelity to "Model default" in Settings.
