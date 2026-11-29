@@ -45,11 +45,11 @@ export function save() {
 }
 
 const DEFAULT_SETTINGS = {
-  apiKey: '',
-  model: 'gpt-image-1.5',
-  quality: 'medium',
-  size: '1024x1536',
-  inputFidelity: 'high',
+  comfyUrl: process.env.COMFYUI_URL || 'http://127.0.0.1:8188',
+  workflow: null, // ComfyUI API-format workflow
+  workflowName: '',
+  slots: {}, // LoadImage nodeId -> { label, strength: { nodeId, input, subtle, balanced, strong } | null }
+  moreLikeDenoise: 0.55,
 };
 
 export async function getSettings() {
@@ -57,14 +57,12 @@ export async function getSettings() {
   try {
     saved = JSON.parse(await fs.readFile(SETTINGS_FILE, 'utf8'));
   } catch {}
-  const s = { ...DEFAULT_SETTINGS, ...saved };
-  if (!s.apiKey && process.env.OPENAI_API_KEY) s.apiKey = process.env.OPENAI_API_KEY;
-  return s;
+  return { ...DEFAULT_SETTINGS, ...saved };
 }
 
 export async function saveSettings(patch) {
   const current = await getSettings();
   const next = { ...current, ...patch };
-  await fs.writeFile(SETTINGS_FILE, JSON.stringify(next, null, 2), { mode: 0o600 });
+  await fs.writeFile(SETTINGS_FILE, JSON.stringify(next, null, 2));
   return next;
 }

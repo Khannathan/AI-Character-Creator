@@ -13,6 +13,11 @@ const TABS = [
   { id: 'settings', label: 'Settings' },
 ];
 
+function GalleryCount({ characters, goonMode }) {
+  const n = goonMode ? characters.length : characters.filter((c) => !c.bigGoon).length;
+  return n > 0 ? <span className="tab-count">{n}</span> : null;
+}
+
 export default function App() {
   const [tab, setTab] = useState('create');
   const [categories, setCategories] = useState([]);
@@ -56,6 +61,18 @@ export default function App() {
 
   const [focusId, setFocusId] = useState(null);
   const [stageCleared, setStageCleared] = useState(false);
+  const [goonMode, setGoonMode] = useState(() => {
+    try {
+      return localStorage.getItem('character-forge:goon') === '1';
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('character-forge:goon', goonMode ? '1' : '0');
+    } catch {}
+  }, [goonMode]);
 
   // Gallery actions: put a character on the stage (so More Like This can use
   // it), optionally restoring the brief and reference selections it came from.
@@ -66,8 +83,7 @@ export default function App() {
         for (const r of ch.references || []) {
           next.selections[r.categoryId] = { enabled: true, strength: r.strength, imageIds: r.imageIds };
         }
-        const { model, inputFidelity, ...out } = ch.settings || {};
-        next.output = { ...d.output, ...out };
+        if (ch.settings?.size) next.output = { ...d.output, size: ch.settings.size };
         return next;
       });
     }
@@ -87,13 +103,19 @@ export default function App() {
           {TABS.map((t) => (
             <button key={t.id} className={'tab' + (tab === t.id ? ' active' : '')} onClick={() => setTab(t.id)}>
               {t.label}
-              {t.id === 'gallery' && characters.length > 0 && <span className="tab-count">{characters.length}</span>}
+              {t.id === 'gallery' && <GalleryCount characters={characters} goonMode={goonMode} />}
             </button>
           ))}
         </nav>
-        <div className="key-status" onClick={() => setTab('settings')} title="OpenAI connection">
-          <span className={'dot ' + (settings?.hasKey ? 'ok' : 'bad')} />
-          {settings?.hasKey ? settings.model : 'No API key'}
+        <div className={'goon-toggle' + (goonMode ? ' on' : '')} title="Show images marked The Big Goon. When off they are hidden and never sent.">
+          <span className="field-label">Goon Mode</span>
+          <button className={'switch' + (goonMode ? ' on' : '')} onClick={() => setGoonMode((v) => !v)} aria-pressed={goonMode}>
+            <span />
+          </button>
+        </div>
+        <div className="key-status" onClick={() => setTab('settings')} title="ComfyUI workflow">
+          <span className={'dot ' + (settings?.hasWorkflow && !settings?.workflowError ? 'ok' : 'bad')} />
+          {settings?.hasWorkflow ? settings.workflowName : 'No workflow'}
         </div>
       </header>
 
@@ -111,6 +133,7 @@ export default function App() {
             focusToken={focusId}
             stageCleared={stageCleared}
             setStageCleared={setStageCleared}
+            goonMode={goonMode}
           />
         )}
         {tab === 'references' && (
@@ -119,10 +142,12 @@ export default function App() {
             setCategories={setCategories}
             updateCategory={updateCategory}
             notify={notify}
+            settings={settings}
+            goonMode={goonMode}
           />
         )}
         {tab === 'gallery' && (
-          <GalleryView characters={characters} setCharacters={setCharacters} onLoad={loadCharacter} notify={notify} />
+          <GalleryView characters={goonMode ? characters : characters.filter((c) => !c.bigGoon)} setCharacters={setCharacters} onLoad={loadCharacter} notify={notify} />
         )}
         {tab === 'settings' && <SettingsView settings={settings} setSettings={setSettings} notify={notify} />}
       </main>

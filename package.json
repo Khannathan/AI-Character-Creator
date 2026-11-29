@@ -2,7 +2,7 @@
   "name": "character-forge",
   "version": "0.1.0",
   "private": true,
-  "description": "A video-game-style character creator that generates characters with OpenAI image models, guided by your own reference categories.",
+  "description": "A video-game-style character creator that generates characters with ComfyUI (Anima Turbo), guided by your own reference categories.",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k -n server,web -c yellow,cyan \"node --watch server/index.js\" \"vite\"",

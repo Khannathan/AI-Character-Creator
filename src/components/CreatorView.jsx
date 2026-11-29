@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, charUrl } from '../api.js';
 import { emptyDraft } from '../draft.js';
-import ReferenceLayers from './ReferenceLayers.jsx';
+import ReferenceLayers, { visibleImages } from './ReferenceLayers.jsx';
 
 const SECTIONS = [
   { id: 'identity', label: 'Identity', icon: '♛' },
@@ -11,14 +11,15 @@ const SECTIONS = [
   { id: 'scene', label: 'Scene', icon: '✦' },
 ];
 
+// Suggestions use Danbooru-style tags, which Anima understands best.
 const LISTS = {
-  species: ['Human', 'Elf', 'Half-elf', 'Dwarf', 'Orc', 'Halfling', 'Tiefling', 'Dragonborn', 'Beastfolk', 'Android', 'Undead', 'Fae'],
-  archetype: ['Warrior', 'Knight', 'Paladin', 'Ranger', 'Rogue', 'Assassin', 'Mage', 'Necromancer', 'Cleric', 'Druid', 'Bard', 'Mercenary', 'Noble', 'Merchant', 'Pilot', 'Hacker'],
-  age: ['Teenager', 'Young adult', 'Adult', 'Middle-aged', 'Elderly', 'Ancient'],
-  skin: ['Pale', 'Fair', 'Olive', 'Tan', 'Brown', 'Deep brown', 'Ash grey', 'Blue', 'Green', 'Scaled'],
-  expression: ['Neutral', 'Confident smirk', 'Determined', 'Stern', 'Warm smile', 'Fierce', 'Melancholy', 'Mischievous'],
-  pose: ['Standing, full body, facing the viewer', 'Three-quarter view, relaxed stance', 'Heroic battle-ready stance', 'Casting a spell', 'Turnaround sheet: front, side and back views'],
-  background: ['Plain neutral studio background', 'Transparent / no background', 'Dark gradient backdrop', 'Fantasy tavern', 'Ruined castle', 'Neon city street', 'Forest clearing'],
+  species: ['human', 'elf', 'dwarf', 'orc', 'demon', 'angel', 'kitsune', 'cat ears', 'android', 'vampire', 'monster girl', 'dragon girl'],
+  archetype: ['knight', 'paladin', 'ranger', 'rogue', 'assassin', 'mage', 'witch', 'priest', 'samurai', 'ninja', 'pirate', 'mercenary', 'noble', 'adventurer'],
+  age: ['teenage', 'young adult', 'adult', 'mature', 'old'],
+  skin: ['pale skin', 'fair skin', 'tan', 'dark skin', 'grey skin', 'blue skin', 'freckles', 'scar'],
+  expression: ['expressionless', 'smirk', 'smile', 'serious', 'angry', 'determined', 'sad', 'open mouth'],
+  pose: ['standing, looking at viewer', 'cowboy shot', 'from side', 'dynamic pose', 'holding sword', 'casting spell', 'multiple views, reference sheet'],
+  background: ['simple background, white background', 'grey background', 'gradient background', 'transparent background', 'outdoors, forest', 'castle', 'city, night'],
 };
 
 const BUILD_LABELS = ['Very slender', 'Slim', 'Lean', 'Average', 'Sturdy', 'Muscular', 'Massive'];
@@ -26,10 +27,10 @@ const HEIGHT_LABELS = ['Very short', 'Short', 'Below avg.', 'Average', 'Tall', '
 const label = (v, words) => words[Math.min(words.length - 1, Math.floor((Number(v) / 100) * words.length))];
 
 const SIZES = [
-  { v: '1024x1536', l: 'Portrait' },
-  { v: '1024x1024', l: 'Square' },
-  { v: '1536x1024', l: 'Landscape' },
-  { v: 'auto', l: 'Auto' },
+  { v: 'portrait', l: 'Portrait' },
+  { v: 'square', l: 'Square' },
+  { v: 'landscape', l: 'Landscape' },
+  { v: 'workflow', l: 'Workflow' },
 ];
 
 function Field({ label: l, children, hint }) {
@@ -67,26 +68,19 @@ function TextList({ id, value, onChange, placeholder }) {
   );
 }
 
-export function buildRequest(draft, categories) {
+export function buildRequest(draft, categories, goonMode) {
   const references = [];
-  let count = 0;
   for (const cat of categories) {
     const sel = draft.selections[cat.id];
     if (!sel?.enabled) continue;
-    const valid = new Set(cat.images.map((i) => i.id));
+    const valid = new Set(visibleImages(cat, goonMode).map((i) => i.id));
     const imageIds = (sel.imageIds || []).filter((id) => valid.has(id));
-    if (!imageIds.length) continue;
-    const combine = Boolean(sel.combine) && imageIds.length > 1;
-    references.push({ categoryId: cat.id, imageIds, strength: sel.strength || cat.defaultStrength, combine });
-    count += combine ? 1 : imageIds.length;
+    if (!imageIds.length && !cat.tags) continue;
+    references.push({ categoryId: cat.id, imageIds, strength: sel.strength || cat.defaultStrength });
   }
   return {
-    body: {
-      attributes: draft.attributes,
-      references,
-      ...draft.output,
-    },
-    count,
+    body: { attributes: draft.attributes, references, size: draft.output.size, n: draft.output.n, goonMode: Boolean(goonMode) },
+    count: references.length,
   };
 }
 
@@ -102,7 +96,7 @@ function useElapsed(running) {
   return s;
 }
 
-export default function CreatorView({ categories, characters, settings, draft, setDraft, onGenerated, notify, goTo, focusToken, stageCleared, setStageCleared }) {
+export default function CreatorView({ categories, characters, settings, draft, setDraft, onGenerated, notify, goTo, focusToken, stageCleared, setStageCleared, goonMode }) {
   const focusId = focusToken ? focusToken.split(':')[0] : null;
   const [section, setSection] = useState('identity');
   const [busy, setBusy] = useState(null); // null | 'generate' | 'more'
@@ -110,17 +104,19 @@ export default function CreatorView({ categories, characters, settings, draft, s
   const [results, setResults] = useState(null);
   const [active, setActive] = useState(0);
   const [showPrompt, setShowPrompt] = useState(false);
-  const [prompt, setPrompt] = useState('');
+  const [prompt, setPrompt] = useState(null);
   const elapsed = useElapsed(busy);
 
   const a = draft.attributes;
   const setAttr = (k, v) => setDraft((d) => ({ ...d, attributes: { ...d.attributes, [k]: v } }));
   const setOutput = (k, v) => setDraft((d) => ({ ...d, output: { ...d.output, [k]: v } }));
 
-  const max = settings?.maxImages || 16;
-  const { body, count } = useMemo(() => buildRequest(draft, categories), [draft, categories]);
-  const over = count > max;
-  const focusChar = focusId ? characters.find((c) => c.id === focusId) : null;
+  const { body, count } = useMemo(() => buildRequest(draft, categories, goonMode), [draft, categories, goonMode]);
+  const visibleChars = goonMode ? characters : characters.filter((c) => !c.bigGoon);
+  const focusChar = focusId ? visibleChars.find((c) => c.id === focusId) : null;
+  const ready = settings?.hasWorkflow && !settings?.workflowError;
+  const canMore = settings?.analysis?.canImg2Img;
+  const denoise = draft.output.denoise ?? settings?.moreLikeDenoise ?? 0.55;
 
   // Opening a character from the gallery puts it on the stage.
   useEffect(() => {
@@ -136,25 +132,26 @@ export default function CreatorView({ categories, characters, settings, draft, s
     const t = setTimeout(() => {
       api
         .post('/api/prompt-preview', body)
-        .then((r) => setPrompt(r.prompt))
-        .catch((e) => setPrompt('⚠ ' + e.message));
+        .then((r) => setPrompt(r))
+        .catch((e) => setPrompt({ error: e.message }));
     }, 250);
     return () => clearTimeout(t);
   }, [showPrompt, body]);
 
-  const shown = results || (stageCleared ? null : focusChar ? [focusChar] : characters[0] ? [characters[0]] : null);
+  const visibleResults = results && (goonMode ? results : results.filter((c) => !c.bigGoon));
+  const shown = visibleResults?.length ? visibleResults : stageCleared ? null : focusChar ? [focusChar] : visibleChars[0] ? [visibleChars[0]] : null;
   const current = shown?.[Math.min(active, shown.length - 1)];
 
-  // Generate: a fresh interpretation of the brief + active references. The
-  // picture on stage is NOT sent. More Like This: same brief + references,
-  // plus the picture on stage as image 1, with an optional tweak.
+  // Generate: a new seed with the brief + active references; the picture on
+  // stage is NOT used. More Like This: starts from the picture on stage
+  // (image-to-image), with optional extra tags.
   const run = async (mode) => {
-    if (!settings?.hasKey) {
-      notify('Add your OpenAI API key in Settings first.', 'error');
+    if (!ready) {
+      notify(settings?.workflowError || 'Load a ComfyUI workflow in Settings first.', 'error');
       goTo('settings');
       return;
     }
-    const req = mode === 'more' ? { ...body, base: { characterId: current.id, instruction: tweak } } : body;
+    const req = mode === 'more' ? { ...body, base: { characterId: current.id, instruction: tweak, denoise } } : body;
     setBusy(mode);
     try {
       const created = await api.post('/api/generate', req);
@@ -194,18 +191,19 @@ export default function CreatorView({ categories, characters, settings, draft, s
             <>
               <Field label="Name">
                 <input className="input" value={a.name} placeholder="Unnamed hero" onChange={(e) => setAttr('name', e.target.value)} />
+                <span className="field-hint">For your gallery only. It is not sent to ComfyUI.</span>
               </Field>
               <Field label="Presentation">
                 <Chips value={a.presentation} options={['Masculine', 'Feminine', 'Androgynous']} onChange={(v) => setAttr('presentation', v)} />
               </Field>
               <Field label="Species / race">
-                <TextList id="species" value={a.species} onChange={(v) => setAttr('species', v)} placeholder="Human, Elf, Android…" />
+                <TextList id="species" value={a.species} onChange={(v) => setAttr('species', v)} placeholder="elf, kitsune, android…" />
               </Field>
               <Field label="Class / role">
-                <TextList id="archetype" value={a.archetype} onChange={(v) => setAttr('archetype', v)} placeholder="Ranger, Mage…" />
+                <TextList id="archetype" value={a.archetype} onChange={(v) => setAttr('archetype', v)} placeholder="ranger, mage…" />
               </Field>
               <Field label="Age">
-                <TextList id="age" value={a.age} onChange={(v) => setAttr('age', v)} placeholder="Young adult" />
+                <TextList id="age" value={a.age} onChange={(v) => setAttr('age', v)} placeholder="young adult" />
               </Field>
             </>
           )}
@@ -219,7 +217,7 @@ export default function CreatorView({ categories, characters, settings, draft, s
                 <input type="range" className="slider" min="0" max="100" value={a.height} onChange={(e) => setAttr('height', Number(e.target.value))} />
               </Field>
               <Field label="Skin">
-                <TextList id="skin" value={a.skin} onChange={(v) => setAttr('skin', v)} placeholder="Olive, freckled, scarred…" />
+                <TextList id="skin" value={a.skin} onChange={(v) => setAttr('skin', v)} placeholder="tan, freckles…" />
               </Field>
             </>
           )}
@@ -227,25 +225,25 @@ export default function CreatorView({ categories, characters, settings, draft, s
           {section === 'face' && (
             <>
               <Field label="Hair">
-                <input className="input" value={a.hair} placeholder="Long silver braid, shaved sides…" onChange={(e) => setAttr('hair', e.target.value)} />
+                <input className="input" value={a.hair} placeholder="long hair, silver hair, braid" onChange={(e) => setAttr('hair', e.target.value)} />
               </Field>
               <Field label="Eyes">
-                <input className="input" value={a.eyes} placeholder="Amber, narrow, glowing…" onChange={(e) => setAttr('eyes', e.target.value)} />
+                <input className="input" value={a.eyes} placeholder="red eyes, glowing eyes" onChange={(e) => setAttr('eyes', e.target.value)} />
               </Field>
               <Field label="Expression">
-                <TextList id="expression" value={a.expression} onChange={(v) => setAttr('expression', v)} placeholder="Confident smirk" />
+                <TextList id="expression" value={a.expression} onChange={(v) => setAttr('expression', v)} placeholder="smirk" />
               </Field>
-              <p className="tip">For a specific face or lip shape, use a reference category instead. It is far more precise than words.</p>
+              <p className="tip">Tags work best here, for example "long hair, silver hair, braid" or "red eyes".</p>
             </>
           )}
 
           {section === 'outfit' && (
             <>
               <Field label="Outfit / armor">
-                <textarea className="input" rows={5} value={a.outfit} placeholder="Weathered leather armor with brass buckles, hooded travel cloak…" onChange={(e) => setAttr('outfit', e.target.value)} />
+                <textarea className="input" rows={5} value={a.outfit} placeholder="leather armor, hooded cloak, belt, boots" onChange={(e) => setAttr('outfit', e.target.value)} />
               </Field>
               <Field label="Color palette">
-                <input className="input" value={a.palette} placeholder="Deep green, burnt orange, gold trim" onChange={(e) => setAttr('palette', e.target.value)} />
+                <input className="input" value={a.palette} placeholder="green and gold theme" onChange={(e) => setAttr('palette', e.target.value)} />
               </Field>
             </>
           )}
@@ -262,10 +260,10 @@ export default function CreatorView({ categories, characters, settings, draft, s
                 <TextList id="background" value={a.background} onChange={(v) => setAttr('background', v)} />
               </Field>
               <Field label="Anything else">
-                <textarea className="input" rows={3} value={a.extra} placeholder="A raven on the shoulder, glowing runes on the left arm…" onChange={(e) => setAttr('extra', e.target.value)} />
+                <textarea className="input" rows={3} value={a.extra} placeholder="bird on shoulder, glowing runes" onChange={(e) => setAttr('extra', e.target.value)} />
               </Field>
               <Field label="Avoid">
-                <input className="input" value={a.negative} placeholder="Helmets, capes, extra fingers…" onChange={(e) => setAttr('negative', e.target.value)} />
+                <input className="input" value={a.negative} placeholder="helmet, cape" onChange={(e) => setAttr('negative', e.target.value)} />
               </Field>
             </>
           )}
@@ -294,7 +292,7 @@ export default function CreatorView({ categories, characters, settings, draft, s
             <div className="forging">
               <div className="ring" />
               <div className="forging-text">Generating… {elapsed}s</div>
-              <div className="forging-sub">Image generation usually takes 20–90 seconds</div>
+              <div className="forging-sub">Waiting for ComfyUI. The first run after starting it also loads the model.</div>
             </div>
           )}
           {current && !busy && (
@@ -320,18 +318,8 @@ export default function CreatorView({ categories, characters, settings, draft, s
             <span className="field-label">Shape</span>
             <div className="seg">
               {SIZES.map((s) => (
-                <button key={s.v} className={(draft.output.size || settings?.size) === s.v ? 'on' : ''} onClick={() => setOutput('size', s.v)}>
+                <button key={s.v} className={(draft.output.size || 'portrait') === s.v ? 'on' : ''} onClick={() => setOutput('size', s.v)} title={s.v === 'workflow' ? 'Use the size set in your workflow' : ''}>
                   {s.l}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="control">
-            <span className="field-label">Quality</span>
-            <div className="seg">
-              {['low', 'medium', 'high'].map((q) => (
-                <button key={q} className={(draft.output.quality || settings?.quality) === q ? 'on' : ''} onClick={() => setOutput('quality', q)}>
-                  {q}
                 </button>
               ))}
             </div>
@@ -346,38 +334,28 @@ export default function CreatorView({ categories, characters, settings, draft, s
               ))}
             </div>
           </div>
-          <div className="control">
-            <span className="field-label">Background</span>
-            <div className="seg">
-              {['auto', 'transparent', 'opaque'].map((b) => (
-                <button key={b} className={draft.output.background === b ? 'on' : ''} onClick={() => setOutput('background', b)}>
-                  {b}
-                </button>
-              ))}
-            </div>
-          </div>
         </div>
 
         <div className="generate-row">
           <button className="btn ghost" onClick={() => setShowPrompt((s) => !s)}>
             {showPrompt ? 'Hide prompt' : 'View prompt'}
           </button>
-          <button className="btn primary big" disabled={Boolean(busy) || over} onClick={() => run('generate')} title="A new interpretation of your brief and active references. The picture on stage is not used.">
+          <button className="btn primary big" disabled={Boolean(busy)} onClick={() => run('generate')} title="A new seed with your brief and active categories. The picture on stage is not used.">
             {busy === 'generate' ? 'Generating…' : 'Generate'}
             <span className="btn-sub">
-              brief + {count} reference{count === 1 ? '' : 's'}
+              new seed · {count} categor{count === 1 ? 'y' : 'ies'}
             </span>
           </button>
           <button
             className="btn big more"
-            disabled={Boolean(busy) || !current || count + 1 > max}
+            disabled={Boolean(busy) || !current || (settings?.hasWorkflow && !canMore)}
             onClick={() => run('more')}
-            title="Use the picture on stage as an extra reference, together with your brief and active references."
+            title={canMore === false ? 'Your workflow needs a KSampler with denoise and a VAE Decode node for this.' : 'Start from the picture on stage (image-to-image) with your brief and active categories.'}
           >
             {current && <img src={charUrl(current)} alt="" />}
             <span className="more-text">
               {busy === 'more' ? 'Generating…' : 'More like this'}
-              <span className="btn-sub">picture on stage + brief</span>
+              <span className="btn-sub">from the picture on stage</span>
             </span>
           </button>
         </div>
@@ -398,16 +376,40 @@ export default function CreatorView({ categories, characters, settings, draft, s
             className="input"
             value={tweak}
             onChange={(e) => setTweak(e.target.value)}
-            placeholder="Optional for More Like This: what to change, e.g. darker armor, add a scar"
+            placeholder="Optional extra tags for More Like This, e.g. black armor, scar"
           />
+          <label className="change-amount" title="How far More Like This may drift from the picture on stage (denoise).">
+            <span className="field-label">Change {Math.round(denoise * 100)}%</span>
+            <input type="range" className="slider" min="0.1" max="0.9" step="0.05" value={denoise} onChange={(e) => setOutput('denoise', Number(e.target.value))} />
+          </label>
         </div>
-        {over && <p className="warn">That's {count} images. OpenAI accepts at most {max} per generation, so deselect a few.</p>}
-        {!over && current && count + 1 > max && <p className="warn">More Like This needs one free reference slot. Deselect an image to use it.</p>}
-        {showPrompt && <pre className="prompt-box">{prompt || '…'}</pre>}
+        {!ready && (
+          <p className="warn">
+            No ComfyUI workflow yet.{' '}
+            <button className="link" onClick={() => goTo('settings')}>
+              Set it up in Settings
+            </button>
+          </p>
+        )}
+        {showPrompt && (
+          <pre className="prompt-box">
+            {!prompt
+              ? '…'
+              : prompt.error
+                ? '⚠ ' + prompt.error
+                : `PROMPT\n${prompt.positive}\n\nNEGATIVE\n${prompt.negative}\n\nREFERENCE SLOTS\n${
+                    prompt.slots.length
+                      ? prompt.slots
+                          .map((s) => `${s.label}: ${s.count ? `${s.count} image${s.count > 1 ? 's' : ''}${s.count > 1 ? ' (tiled into 1)' : ''}, ${s.strength}${s.value != null ? ` = ${s.value}` : ''}` : 'empty, strength set to 0'}`)
+                          .join('\n')
+                      : 'none in this workflow'
+                  }`}
+          </pre>
+        )}
       </section>
 
       {/* ---------- right: reference layers ---------- */}
-      <ReferenceLayers categories={categories} draft={draft} setDraft={setDraft} count={count} max={max} goTo={goTo} />
+      <ReferenceLayers categories={categories} draft={draft} setDraft={setDraft} settings={settings} goonMode={goonMode} goTo={goTo} />
     </div>
   );
 }

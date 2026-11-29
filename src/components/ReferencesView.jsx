@@ -4,13 +4,6 @@ import CropModal from './CropModal.jsx';
 
 const COLORS = ['#c9a227', '#4fa3c7', '#c75a7a', '#6bbf6b', '#8a7fd1', '#d9813b', '#46b5a5', '#b0b6c3'];
 
-const EXAMPLES = [
-  'Use only for the overall shape of the face: jawline, chin and cheekbones. Ignore everything else.',
-  'Match the leather texture and stitching on the armor. Do not copy the armor design itself.',
-  'Match the overall art style, brushwork and color grading. Do not copy the subjects.',
-  'Use as the exact design of the sword the character holds.',
-];
-
 // Popover listing every category with a checkbox; one image can be in many.
 function MembershipMenu({ img, categories, onChange, onClose }) {
   const inCats = new Set(categories.filter((c) => c.images.some((i) => i.id === img.id)).map((c) => c.id));
@@ -41,21 +34,25 @@ function MembershipMenu({ img, categories, onChange, onClose }) {
   );
 }
 
-function CategoryEditor({ cat, categories, setCategories, updateCategory, onDelete, notify }) {
+function CategoryEditor({ cat, categories, setCategories, updateCategory, onDelete, notify, settings, goonMode }) {
   const [cropping, setCropping] = useState(null);
   const [menuFor, setMenuFor] = useState(null);
   const [alsoIds, setAlsoIds] = useState([]); // extra categories for new uploads
-  const [form, setForm] = useState({ name: cat.name, useCase: cat.useCase, color: cat.color, defaultStrength: cat.defaultStrength });
+  const pick = (c) => ({ name: c.name, useCase: c.useCase || '', tags: c.tags || '', slot: c.slot || '', color: c.color, defaultStrength: c.defaultStrength });
+  const [form, setForm] = useState(pick(cat));
+  const slots = settings?.analysis?.slots || [];
+  const slotLabel = (id) => settings?.slots?.[id]?.label || slots.find((s) => s.nodeId === id)?.title || `Load Image #${id}`;
+  const images = goonMode ? cat.images : cat.images.filter((i) => !i.bigGoon);
+  const hiddenCount = cat.images.length - images.length;
   const [uploading, setUploading] = useState(false);
   const [drag, setDrag] = useState(false);
   const fileRef = useRef();
 
   useEffect(() => {
-    setForm({ name: cat.name, useCase: cat.useCase, color: cat.color, defaultStrength: cat.defaultStrength });
+    setForm(pick(cat));
   }, [cat.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const dirty =
-    form.name !== cat.name || form.useCase !== cat.useCase || form.color !== cat.color || form.defaultStrength !== cat.defaultStrength;
+  const dirty = JSON.stringify(form) !== JSON.stringify(pick(cat));
 
   const save = async () => {
     try {
@@ -95,6 +92,14 @@ function CategoryEditor({ cat, categories, setCategories, updateCategory, onDele
 
   const memberCount = (img) => categories.filter((c) => c.images.some((i) => i.id === img.id)).length;
 
+  const toggleGoon = async (img) => {
+    try {
+      setCategories((await api.put(`/api/images/${img.id}`, { bigGoon: !img.bigGoon })).categories);
+    } catch (e) {
+      notify(e.message, 'error');
+    }
+  };
+
   const removeImage = async (img) => {
     try {
       setCategories((await api.del(`/api/categories/${cat.id}/images/${img.id}`)).categories);
@@ -121,16 +126,32 @@ function CategoryEditor({ cat, categories, setCategories, updateCategory, onDele
       </div>
 
       <label className="field">
-        <span className="field-label">Use case: tell the AI exactly what to take from these images</span>
-        <textarea className="input" rows={4} value={form.useCase} onChange={(e) => setForm({ ...form, useCase: e.target.value })} placeholder={EXAMPLES[0]} />
-        <span className="field-hint">
-          Be specific about what to use <i>and</i> what to ignore. Examples:{' '}
-          {EXAMPLES.slice(1).map((ex, i) => (
-            <button key={i} className="link example" onClick={() => setForm({ ...form, useCase: ex })}>
-              “{ex.split('.')[0]}”
-            </button>
+        <span className="field-label">Prompt tags (added while this category is on)</span>
+        <textarea className="input" rows={2} value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} placeholder="leather armor, brown leather, stitching" />
+        <span className="field-hint">Anima reads Danbooru-style tags: lowercase, comma separated, spaces instead of underscores. This is how a category steers details like a texture or an art style.</span>
+      </label>
+
+      <div className="field">
+        <span className="field-label">Images feed</span>
+        <select className="input" value={form.slot} onChange={(e) => setForm({ ...form, slot: e.target.value })}>
+          <option value="">No slot (tags only; images are just for your own reference)</option>
+          {slots.map((sl) => (
+            <option key={sl.nodeId} value={sl.nodeId}>
+              {slotLabel(sl.nodeId)}
+            </option>
           ))}
+          {form.slot && !slots.some((sl) => sl.nodeId === form.slot) && <option value={form.slot}>Missing slot #{form.slot} (not in the current workflow)</option>}
+        </select>
+        <span className="field-hint">
+          {slots.length
+            ? 'The Load Image node in your workflow that receives this category’s selected images, for example the one feeding an IP-Adapter or the Anima Ref Adapter.'
+            : 'Load a workflow with Load Image nodes in Settings to send images to ComfyUI.'}
         </span>
+      </div>
+
+      <label className="field">
+        <span className="field-label">Notes</span>
+        <textarea className="input" rows={2} value={form.useCase} onChange={(e) => setForm({ ...form, useCase: e.target.value })} placeholder="What this category is for (only for you; not sent to ComfyUI)" />
       </label>
 
       <div className="field">
@@ -191,8 +212,8 @@ function CategoryEditor({ cat, categories, setCategories, updateCategory, onDele
       </div>
 
       <div className="ref-grid">
-        {cat.images.map((img) => (
-          <div key={img.id} className="ref-tile">
+        {images.map((img) => (
+          <div key={img.id} className={'ref-tile' + (img.bigGoon ? ' goon' : '')}>
             <img src={refUrl(cat, img)} alt={img.originalName} loading="lazy" />
             <button className="ref-del" onClick={() => removeImage(img)} title="Remove">
               ✕
@@ -204,13 +225,19 @@ function CategoryEditor({ cat, categories, setCategories, updateCategory, onDele
               {memberCount(img) > 1 ? `In ${memberCount(img)} categories` : 'Categories'}
             </button>
             {img.source && <span className="ref-badge" title="Cropped from another reference">crop</span>}
+            {goonMode && (
+              <button className={'ref-goon' + (img.bigGoon ? ' on' : '')} onClick={() => toggleGoon(img)} title="Images marked The Big Goon are hidden and never sent while Goon Mode is off">
+                {img.bigGoon ? '★ The Big Goon' : '☆ Big Goon'}
+              </button>
+            )}
             {menuFor === img.id && (
               <MembershipMenu img={img} categories={categories} onChange={(ids) => setMembership(img, ids)} onClose={() => setMenuFor(null)} />
             )}
           </div>
         ))}
       </div>
-      {cat.images.length > 0 && (
+      {hiddenCount > 0 && <p className="field-hint">{hiddenCount} hidden image{hiddenCount > 1 ? 's' : ''}. Turn on Goon Mode to see them.</p>}
+      {images.length > 0 && (
         <p className="field-hint">
           Tips: use ✂ Crop to save just part of an image (a mouth, an armor texture). Use Categories to put the same image in several categories without uploading it again. Removing it here keeps it in the others.
         </p>
@@ -222,7 +249,7 @@ function CategoryEditor({ cat, categories, setCategories, updateCategory, onDele
   );
 }
 
-export default function ReferencesView({ categories, setCategories, updateCategory, notify }) {
+export default function ReferencesView({ categories, setCategories, updateCategory, notify, settings, goonMode }) {
   const [selectedId, setSelectedId] = useState(categories[0]?.id);
   const [newName, setNewName] = useState('');
   const selected = categories.find((c) => c.id === selectedId) || categories[0];
@@ -271,14 +298,14 @@ export default function ReferencesView({ categories, setCategories, updateCatego
             <button key={c.id} className={'cat-item' + (selected?.id === c.id ? ' on' : '')} style={{ '--cat': c.color }} onClick={() => setSelectedId(c.id)}>
               <span className="cat-dot" />
               <span className="cat-name">{c.name}</span>
-              <span className="cat-n">{c.images.length}</span>
+              <span className="cat-n">{goonMode ? c.images.length : c.images.filter((i) => !i.bigGoon).length}</span>
             </button>
           ))}
         </div>
       </aside>
       <section className="panel cat-editor">
         {selected ? (
-          <CategoryEditor key={selected.id} cat={selected} categories={categories} setCategories={setCategories} updateCategory={updateCategory} onDelete={remove} notify={notify} />
+          <CategoryEditor key={selected.id} cat={selected} categories={categories} settings={settings} goonMode={goonMode} setCategories={setCategories} updateCategory={updateCategory} onDelete={remove} notify={notify} />
         ) : (
           <div className="empty-note">Create a category to start adding reference images.</div>
         )}

@@ -1,79 +1,96 @@
 # Character Forge
 
-A video-game-style character creator that generates characters with OpenAI's image models (gpt-image), guided by **reference categories you define yourself**.
+A video-game-style character creator that generates characters with **ComfyUI**, built around the **Anima Turbo** anime model, and guided by reference categories you define yourself.
 
-Create a category, describe its use case ("use only for the shape of the lips, ignore everything else"), and upload images to it. When you generate, the selected references are sent as image inputs, and the prompt tells the model which images belong to which category and exactly what each one is for.
+Upload reference images once, crop them, and tag them into categories. Each category can add **prompt tags** and/or feed its images into a **reference slot** (a Load Image node in your ComfyUI workflow, typically wired to an Anima IP-Adapter or the Anima Ref Adapter).
+
+> The previous version, which used OpenAI's image API, is on the `openai-version` branch.
+
+## What you need
+
+1. **ComfyUI**, running on your PC ([desktop app or portable build](https://www.comfy.org/download)). Keep it updated: Anima is supported natively.
+2. **Anima Turbo** model files (from [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima)):
+   - the Anima Turbo checkpoint → `ComfyUI/models/diffusion_models/`
+   - `qwen_3_06b_base.safetensors` → `ComfyUI/models/text_encoders/`
+   - `qwen_image_vae.safetensors` → `ComfyUI/models/vae/`
+3. Optional, for image references: a reference node for Anima, for example
+   - [ComfyUI-Anima-Ref-Adapter](https://github.com/ArcAnima/ComfyUI-Anima-Ref-Adapter): character identity from a reference picture. Its author notes it was trained on Anima base and not tested on the full Turbo model.
+   - [comfyui-anima-ipadapter](https://github.com/Wenaka2004/comfyui-anima-ipadapter)
+4. [Node.js](https://nodejs.org) 18.18 or newer.
 
 ## Quick start
-
-Requires [Node.js](https://nodejs.org) 18.18 or newer.
 
 ```bash
 npm install
 npm start
 ```
 
-Open http://localhost:5174, go to **Settings**, paste your OpenAI API key, and press **Test connection**.
+(On Windows PowerShell, if you see "running scripts is disabled", use `npm.cmd install` / `npm.cmd start`.)
 
-For development with hot reload, run `npm run dev` and open http://localhost:5173.
+Open http://localhost:5174, then:
+
+1. **Settings → ComfyUI address**: usually `http://127.0.0.1:8188`. Press **Save & test connection**.
+2. **Build your workflow in ComfyUI**: start from Anima's example workflow (drag the example image from the Anima model page into ComfyUI). Turbo works best with **CFG 1** and **8 to 12 steps** (sampler `euler` or `er_sde`). To use image references, add a **Load Image** node wired into your adapter node. Make sure it generates correctly in ComfyUI first.
+3. In ComfyUI choose **Workflow → Export (API)** and load that `.json` file in **Settings → Workflow**. The app finds the prompt, seed and size nodes, and lists each **Load Image** node as a reference slot.
+4. For each slot, give it a name and choose the number its **subtle / balanced / strong** buttons control (for example the adapter's `weight` or `ref_guidance`), with a value for each.
+5. **References tab**: give categories tags and/or a slot.
 
 ## How it works
 
 **References tab**
-- Create categories as broad or narrow as you like: *Art Style*, *Face Shape*, *Lip Shape*, *Leather Armor Texture*, *Sword Design*…
-- Each category has a **use case**. This text goes straight into the prompt, so say what to take *and* what to ignore.
-- Pick a **default strength**: subtle, balanced or strong.
-- Drag and drop images in (PNG, JPEG or WebP). Use **New uploads also go to** to add the same upload to several categories at once.
-- **One image, many categories**: hover an image and click **Categories** to choose every category that uses it. The file is stored once. Removing it from one category keeps it in the others.
-- **✂ Crop**: hover any reference and crop just part of it (a mouth, a patch of armor). The crop is saved to the current category by default, and you can pick others too. One photo can feed *Face Shape* whole and *Lip Shape* as a mouth crop, so the model gets less unrelated visual information.
+- Categories can be as broad or narrow as you like: *Character*, *Art Style*, *Leather Armor*…
+- **Prompt tags** are added to the prompt while the category is on. Anima reads Danbooru-style tags: lowercase, comma separated, spaces instead of underscores. Tags are the most reliable way to steer details like a texture.
+- **Images feed** picks the reference slot that receives the category's selected images. If several images go into one slot (from one or several categories), they are tiled into one grid image, since a Load Image node takes one picture.
+- Upload images by drag and drop. **New uploads also go to** adds them to several categories at once. **Categories** on an image changes which categories use it, and the file is stored only once.
+- **✂ Crop** saves part of an image (a face, a piece of armor) as a new reference. It goes to the current category by default.
 
 **Create tab**
-- Left: character attributes (identity, body sliders, face and hair, outfit, scene).
-- Right: reference layers. Toggle a category on, choose which of its images to send, and set its strength. The counter shows how many images will be sent (OpenAI accepts at most 16).
-- **Combine into one sheet** (per layer) tiles that category's selected images into one grid image, so the whole category uses 1 of the 16 slots. Each tile is lower resolution, which suits style and shape better than fine detail.
-- Center: shape, quality, variant count and background options, plus **View prompt** to see exactly what will be sent.
-- **Generate** gives a new interpretation of the same choices. Set the character up once and keep clicking: every click starts from your brief and active references only, and the picture on stage is not sent.
-- **More Like This** adds the picture on stage (whichever variant is selected) as an extra reference, alongside your brief and references. The optional text box under the buttons lets you ask for a change ("darker armor") at the same time.
-- **Clear stage** empties the stage so More Like This has nothing to build on.
-- There is no hidden history on OpenAI's side: the Images API is stateless, and each request contains only what View prompt shows plus the listed images.
+- The brief (presentation, species, outfit, pose…) is turned into tags. The name is only for your gallery.
+- **Generate** queues your workflow with a new random seed, the brief, and the active categories. The picture on stage is never used.
+- **More Like This** starts from the picture on stage (image-to-image). **Change %** controls how far it may drift (denoise). The text box adds extra tags for that run. Your workflow needs a KSampler (or another sampler with `latent_image` and `denoise`) and a VAE Decode node for this.
+- **View prompt** shows the exact prompt, the negative prompt and what each reference slot receives.
+- A slot with no active category is switched off: its strength is set to 0 and it gets a blank image. If your adapter still shows through at 0, point the slot's strength at a different input in Settings.
+- **Clear stage** empties the stage. ComfyUI itself keeps no memory between runs, so there is nothing else to reset.
+
+**Goon Mode** (switch in the top bar)
+- With Goon Mode on, each reference image has a **☆ Big Goon** button to mark it as *The Big Goon*.
+- With Goon Mode off, those images are hidden everywhere, are never sent to ComfyUI, and characters made with them are hidden from the gallery. Crops of a marked image are marked too.
 
 **Gallery tab**
-- Every generated character is saved with its prompt and settings.
-- **Put on stage** shows it on the Create tab, so More Like This builds on it.
-- **Put on stage + load its brief** also restores the attributes and reference selections that produced it.
+- Every result is saved with its prompt, seed and the references used.
+- **Put on stage** shows it on the Create tab so More Like This can build on it. **Put on stage + load its brief** also restores the settings that made it.
 
 ## Where things are stored
 
-Everything stays on your computer in `./data` (change it with the `DATA_DIR` environment variable):
+Everything stays on your computer in `./data` (change it with `DATA_DIR`):
 
 - `data/db.json`: categories and character metadata
-- `data/refs/library/`: reference images (each stored once, linked from any number of categories)
-- `data/sheets/`: cached contact sheets for combined categories
+- `data/settings.json`: ComfyUI address, workflow and slot settings
+- `data/refs/library/`: reference images (each stored once)
+- `data/sheets/`: cached tiled sheets
 - `data/characters/`: generated images
-- `data/settings.json`: your API key and model choice (your key can also come from the `OPENAI_API_KEY` environment variable)
 
-The `data` folder is git-ignored. Your key is only sent to OpenAI, from the local server, never from the browser.
+Uploaded references are also copied into ComfyUI's `input/character-forge/` folder when you generate.
 
 ## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PORT` | `5174` | Server port |
+| `PORT` | `5174` | App port |
 | `HOST` | `127.0.0.1` | Bind address (local only by default) |
 | `DATA_DIR` | `./data` | Where data is stored |
-| `OPENAI_API_KEY` | (none) | Used if no key is saved in Settings |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API base URL |
+| `COMFYUI_URL` | `http://127.0.0.1:8188` | Default ComfyUI address |
 
 ## Troubleshooting
 
-- **Windows: "running scripts is disabled on this system"** when running `npm`: use `npm.cmd install` / `npm.cmd start`, or run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once in PowerShell.
-- **"organization must be verified"**: OpenAI requires organization verification for gpt-image models. Do it in the OpenAI dashboard under Settings → Organization.
-- **Model not found**: change the model in Settings (for example `gpt-image-1`).
-- **`input_fidelity` rejected**: set Reference fidelity to "Model default" in Settings.
-- Generation usually takes 20 to 90 seconds. High quality and more reference images take longer and cost more.
+- **"This is the regular workflow format"**: export with **Workflow → Export (API)**, not Save or Export.
+- **"Could not reach ComfyUI"**: check that ComfyUI is running and the address in Settings matches the one ComfyUI prints at startup.
+- **ComfyUI rejected the workflow**: the message lists the node and problem, usually a missing model file or custom node. Fix it in ComfyUI, re-export and load the workflow again.
+- **The first generation is slow**: ComfyUI loads the model on the first run.
 
-## Tests
+## Development
 
 ```bash
+npm run dev   # app with hot reload on http://localhost:5173
 npm test
 ```

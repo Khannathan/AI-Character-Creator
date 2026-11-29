@@ -1,5 +1,5 @@
 // Tiles several reference images into one grid image ("contact sheet") so a
-// whole category costs a single slot of OpenAI's 16-image limit.
+// whole category fits into one image input (e.g. one ComfyUI Load Image node).
 import sharp from 'sharp';
 import fs from 'node:fs/promises';
 import path from 'node:path';

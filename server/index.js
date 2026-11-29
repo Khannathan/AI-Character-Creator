@@ -5,9 +5,10 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as store from './store.js';
-import { buildPrompt, MAX_IMAGES } from './prompt.js';
-import { generateImages, checkKey } from './openai.js';
 import { makeContactSheet } from './sheet.js';
+import { buildPrompts, joinTags, DEFAULT_PREFIX, DEFAULT_NEGATIVE } from './tags.js';
+import { analyzeWorkflow, applyToWorkflow, validateApiWorkflow } from './workflow.js';
+import * as comfy from './comfy.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5174);
@@ -18,23 +19,24 @@ const db = store.getDb();
 
 const SEED_CATEGORIES = [
   {
-    name: 'Art Style',
-    useCase:
-      'Match the overall art style, rendering technique, line work, shading and color treatment of these images. Do not copy their characters, poses or subjects.',
-    color: '#c9a227',
-    defaultStrength: 'strong',
-  },
-  {
-    name: 'Face Shape',
-    useCase:
-      'Use only for the overall shape of the face: jawline, chin, cheekbones and face proportions. Ignore eyes, lips, skin, hair, expression and identity.',
+    name: 'Character Reference',
+    useCase: 'Who the character is: face, hair, outfit. Assign this to the reference slot your adapter node reads from.',
+    tags: '',
     color: '#4fa3c7',
     defaultStrength: 'balanced',
   },
   {
-    name: 'Lip Shape',
-    useCase: 'Use only for the shape and fullness of the lips. Ignore everything else in these images.',
-    color: '#c75a7a',
+    name: 'Art Style',
+    useCase: 'Overall look. Tags work on their own; images only matter if you give this category a slot.',
+    tags: 'anime coloring, cel shading',
+    color: '#c9a227',
+    defaultStrength: 'subtle',
+  },
+  {
+    name: 'Leather Armor',
+    useCase: 'Example of a detail category driven by tags.',
+    tags: 'leather armor, brown leather, stitching, buckles',
+    color: '#d9813b',
     defaultStrength: 'balanced',
   },
 ];
@@ -55,6 +57,16 @@ for (const c of db.categories) {
       im.file = `${c.id}/${im.file}`;
       migrated = true;
     }
+  }
+}
+for (const c of db.categories) {
+  if (typeof c.tags !== 'string') {
+    c.tags = '';
+    migrated = true;
+  }
+  if (typeof c.slot !== 'string') {
+    c.slot = '';
+    migrated = true;
   }
 }
 if (migrated) await store.save();
@@ -86,7 +98,7 @@ function parseJson(v, fallback) {
 }
 
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '20mb' }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -100,33 +112,97 @@ const STRENGTHS = ['subtle', 'balanced', 'strong'];
 const findCategory = (id) => db.categories.find((c) => c.id === id);
 const clean = (s, max = 2000) => String(s ?? '').slice(0, max);
 
-const publicSettings = (s) => ({
-  hasKey: Boolean(s.apiKey),
-  keyHint: s.apiKey ? `…${s.apiKey.slice(-4)}` : '',
-  model: s.model,
-  quality: s.quality,
-  size: s.size,
-  inputFidelity: s.inputFidelity,
-  maxImages: MAX_IMAGES,
-});
+const STRENGTH_DEFAULTS = { subtle: 0.4, balanced: 0.7, strong: 1.0 };
+
+function publicSettings(s) {
+  let analysis = null;
+  let workflowError = '';
+  if (s.workflow) {
+    try {
+      analysis = analyzeWorkflow(s.workflow);
+    } catch (e) {
+      workflowError = e.message;
+    }
+  }
+  return {
+    comfyUrl: s.comfyUrl,
+    workflowName: s.workflowName,
+    hasWorkflow: Boolean(s.workflow),
+    workflowError,
+    analysis,
+    slots: s.slots || {},
+    prefix: s.prefix ?? DEFAULT_PREFIX,
+    negative: s.negative ?? DEFAULT_NEGATIVE,
+    moreLikeDenoise: s.moreLikeDenoise ?? 0.55,
+  };
+}
 
 // ---------- settings ----------
 app.get('/api/settings', async (_req, res) => res.json(publicSettings(await store.getSettings())));
 
 app.put('/api/settings', async (req, res) => {
+  const b = req.body || {};
   const patch = {};
-  for (const k of ['apiKey', 'model', 'quality', 'size', 'inputFidelity']) {
-    if (typeof req.body[k] === 'string') patch[k] = req.body[k].trim();
+  if (typeof b.comfyUrl === 'string') patch.comfyUrl = b.comfyUrl.trim().replace(/\/+$/, '');
+  if (typeof b.prefix === 'string') patch.prefix = clean(b.prefix);
+  if (typeof b.negative === 'string') patch.negative = clean(b.negative);
+  if (typeof b.moreLikeDenoise === 'number') patch.moreLikeDenoise = Math.max(0.05, Math.min(1, b.moreLikeDenoise));
+  if (b.workflow !== undefined) {
+    if (b.workflow === null) {
+      patch.workflow = null;
+      patch.workflowName = '';
+      patch.slots = {};
+    } else {
+      try {
+        validateApiWorkflow(b.workflow);
+        const a = analyzeWorkflow(b.workflow);
+        patch.workflow = b.workflow;
+        patch.workflowName = clean(b.workflowName || 'workflow.json', 200);
+        // Fresh slot settings, pre-filled with the suggested strength inputs.
+        patch.slots = {};
+        for (const sl of a.slots) {
+          patch.slots[sl.nodeId] = {
+            label: sl.title,
+            strength: sl.suggestedStrength ? { nodeId: sl.suggestedStrength.nodeId, input: sl.suggestedStrength.input, ...STRENGTH_DEFAULTS } : null,
+          };
+        }
+      } catch (e) {
+        return res.status(400).json({ error: e.message });
+      }
+    }
+  }
+  if (b.slots && typeof b.slots === 'object' && b.workflow === undefined) {
+    const current = (await store.getSettings()).slots || {};
+    const next = {};
+    for (const [id, v] of Object.entries(b.slots)) {
+      if (!current[id] || !v || typeof v !== 'object') continue;
+      const st = v.strength;
+      next[id] = {
+        label: clean(v.label || current[id].label, 80),
+        strength:
+          st && typeof st.nodeId === 'string' && typeof st.input === 'string'
+            ? {
+                nodeId: st.nodeId,
+                input: st.input,
+                subtle: Number(st.subtle) || 0,
+                balanced: Number(st.balanced) || 0,
+                strong: Number(st.strong) || 0,
+              }
+            : null,
+      };
+    }
+    patch.slots = { ...current, ...next };
   }
   res.json(publicSettings(await store.saveSettings(patch)));
 });
 
 app.post('/api/settings/test', async (_req, res) => {
   const s = await store.getSettings();
-  if (!s.apiKey) return res.status(400).json({ error: 'No API key saved yet.' });
   try {
-    await checkKey(s.apiKey, s.model);
-    res.json({ ok: true, message: `Key works and model "${s.model}" is available.` });
+    const stats = await comfy.systemStats(s.comfyUrl);
+    const dev = stats?.devices?.[0];
+    const ver = stats?.system?.comfyui_version ? ` ${stats.system.comfyui_version}` : '';
+    res.json({ ok: true, message: `Connected to ComfyUI${ver}${dev ? ` on ${dev.name}` : ''}.` });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
@@ -142,6 +218,8 @@ app.post('/api/categories', async (req, res) => {
     id: store.newId(),
     name,
     useCase: clean(req.body.useCase).trim(),
+    tags: clean(req.body.tags).trim(),
+    slot: typeof req.body.slot === 'string' ? req.body.slot : '',
     color: /^#[0-9a-f]{6}$/i.test(req.body.color) ? req.body.color : '#8a7fd1',
     defaultStrength: STRENGTHS.includes(req.body.defaultStrength) ? req.body.defaultStrength : 'balanced',
     images: [],
@@ -157,6 +235,8 @@ app.put('/api/categories/:id', async (req, res) => {
   if (!cat) return res.status(404).json({ error: 'Category not found.' });
   if (typeof req.body.name === 'string' && req.body.name.trim()) cat.name = clean(req.body.name, 80).trim();
   if (typeof req.body.useCase === 'string') cat.useCase = clean(req.body.useCase).trim();
+  if (typeof req.body.tags === 'string') cat.tags = clean(req.body.tags).trim();
+  if (typeof req.body.slot === 'string') cat.slot = clean(req.body.slot, 40);
   if (/^#[0-9a-f]{6}$/i.test(req.body.color)) cat.color = req.body.color;
   if (STRENGTHS.includes(req.body.defaultStrength)) cat.defaultStrength = req.body.defaultStrength;
   await store.save();
@@ -188,7 +268,10 @@ app.post('/api/images', upload.array('images', 50), async (req, res) => {
     const file = `${LIB}/${id}${EXT[f.mimetype]}`;
     await fs.writeFile(path.join(store.REFS_DIR, file), f.buffer);
     const img = { id, file, originalName: clean(f.originalname, 200), addedAt: Date.now() };
-    if (source) img.source = source;
+    if (source) {
+      img.source = source;
+      if (findImage(source.imageId)?.bigGoon) img.bigGoon = true; // crops inherit the flag
+    }
     for (const c of cats) c.images.push({ ...img });
     added.push(img);
   }
@@ -207,6 +290,17 @@ app.put('/api/images/:imageId/categories', async (req, res) => {
     if (!want.has(c.id) && has) c.images = c.images.filter((i) => i.id !== img.id);
   }
   await collectGarbage([img.file]);
+  await store.save();
+  res.json({ categories: db.categories });
+});
+
+// Image flags (currently: bigGoon, hidden while Goon Mode is off).
+app.put('/api/images/:imageId', async (req, res) => {
+  const img = findImage(req.params.imageId);
+  if (!img) return res.status(404).json({ error: 'Image not found.' });
+  if (typeof req.body.bigGoon === 'boolean') {
+    for (const c of db.categories) for (const im of c.images) if (im.id === img.id) im.bigGoon = req.body.bigGoon;
+  }
   await store.save();
   res.json({ categories: db.categories });
 });
@@ -243,101 +337,160 @@ app.delete('/api/characters/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
-// Resolves the request into ordered image paths + prompt. Shared by preview and generate.
-async function planGeneration(body) {
+// Works out prompts and which images go into which LoadImage slot.
+// Several images for one slot (from one or more categories) are tiled into
+// a single sheet, since a LoadImage node takes one image.
+async function planGeneration(body, settings, dryRun) {
+  if (!settings.workflow) throw Object.assign(new Error('Load a ComfyUI workflow in Settings first.'), { status: 400 });
+  const analysis = analyzeWorkflow(settings.workflow);
+  const slotIds = new Set(analysis.slots.map((s) => s.nodeId));
   const attributes = body.attributes && typeof body.attributes === 'object' ? body.attributes : {};
-  const groups = [];
-  const imagePaths = [];
+  const categoryTags = [];
+  const bySlot = {}; // nodeId -> { files: [], strength }
   const usedRefs = [];
-
-  let base = null;
-  if (body.base?.characterId) {
-    const ch = db.characters.find((c) => c.id === body.base.characterId);
-    if (!ch) throw Object.assign(new Error('Base character not found.'), { status: 400 });
-    imagePaths.push(path.join(store.CHARS_DIR, ch.file));
-    base = { count: 1, instruction: clean(body.base.instruction, 500) };
-  }
+  const rank = { subtle: 0, balanced: 1, strong: 2 };
+  const goonMode = body.goonMode === true;
+  let usedGoon = false;
 
   for (const r of Array.isArray(body.references) ? body.references : []) {
     const cat = findCategory(r.categoryId);
     if (!cat) continue;
     const ids = new Set(Array.isArray(r.imageIds) ? r.imageIds : []);
-    const imgs = cat.images.filter((im) => ids.has(im.id));
-    if (!imgs.length) continue;
+    const imgs = cat.images.filter((im) => ids.has(im.id) && (goonMode || !im.bigGoon));
     const strength = STRENGTHS.includes(r.strength) ? r.strength : cat.defaultStrength;
-    const combine = Boolean(r.combine) && imgs.length > 1;
-    if (combine) {
-      // Tile the category's images into one contact sheet, costing one slot.
-      imagePaths.push(await makeContactSheet(imgs.map(refPath), path.join(store.DATA_DIR, 'sheets'), body.dryRun));
-      groups.push({ category: cat, strength, count: 1, sheetOf: imgs.length });
-    } else {
-      for (const im of imgs) imagePaths.push(refPath(im));
-      groups.push({ category: cat, strength, count: imgs.length });
+    if (imgs.some((im) => im.bigGoon)) usedGoon = true;
+    if (cat.tags) categoryTags.push(cat.tags);
+    const slot = cat.slot && slotIds.has(cat.slot) ? cat.slot : '';
+    if (slot && imgs.length) {
+      const b = (bySlot[slot] ||= { files: [], strength });
+      for (const im of imgs) if (!b.files.includes(refPath(im))) b.files.push(refPath(im));
+      if (rank[strength] > rank[b.strength]) b.strength = strength;
     }
-    usedRefs.push({ categoryId: cat.id, categoryName: cat.name, strength, combine, imageIds: imgs.map((i) => i.id) });
+    usedRefs.push({ categoryId: cat.id, categoryName: cat.name, strength, slot, imageIds: imgs.map((i) => i.id) });
   }
 
-  if (imagePaths.length > MAX_IMAGES) {
-    throw Object.assign(
-      new Error(`Too many reference images (${imagePaths.length}). OpenAI accepts at most ${MAX_IMAGES} per generation.`),
-      { status: 400 }
-    );
+  const { positive, negative } = buildPrompts(attributes, categoryTags, settings);
+  const slotPlan = [];
+  const numbers = [];
+  for (const sl of analysis.slots) {
+    const cfg = settings.slots?.[sl.nodeId] || {};
+    const b = bySlot[sl.nodeId];
+    const st = cfg.strength;
+    if (b) {
+      const file = b.files.length > 1 ? await makeContactSheet(b.files, path.join(store.DATA_DIR, 'sheets'), dryRun) : b.files[0];
+      if (st) numbers.push({ nodeId: st.nodeId, input: st.input, value: st[b.strength] });
+      slotPlan.push({ nodeId: sl.nodeId, label: cfg.label || sl.title, file, count: b.files.length, strength: b.strength, value: st ? st[b.strength] : null });
+    } else {
+      // Nothing for this slot: switch its strength input off and feed a blank image.
+      if (!st) {
+        throw Object.assign(
+          new Error(
+            `Reference slot "${cfg.label || sl.title}" has no images. Turn on a category that feeds it, or pick its strength input in Settings so it can be switched off.`
+          ),
+          { status: 400 }
+        );
+      }
+      numbers.push({ nodeId: st.nodeId, input: st.input, value: 0 });
+      slotPlan.push({ nodeId: sl.nodeId, label: cfg.label || sl.title, file: null, count: 0, strength: 'off', value: 0 });
+    }
   }
-  const prompt = buildPrompt(attributes, groups, base);
-  return { attributes, prompt, imagePaths, usedRefs };
+  return { analysis, attributes, positive, negative, slotPlan, numbers, usedRefs, usedGoon };
+}
+
+let blankImage = null;
+async function getBlankImage() {
+  if (blankImage) return blankImage;
+  const sharp = (await import('sharp')).default;
+  blankImage = path.join(store.DATA_DIR, 'blank.png');
+  await sharp({ create: { width: 64, height: 64, channels: 3, background: { r: 128, g: 128, b: 128 } } }).png().toFile(blankImage);
+  return blankImage;
 }
 
 app.post('/api/prompt-preview', async (req, res) => {
   try {
-    const { prompt, imagePaths } = await planGeneration({ ...req.body, dryRun: true });
-    res.json({ prompt, imageCount: imagePaths.length });
+    const settings = await store.getSettings();
+    const { positive, negative, slotPlan } = await planGeneration(req.body, settings, true);
+    res.json({ positive, negative, slots: slotPlan.map(({ file, ...rest }) => rest) });
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message });
   }
 });
 
+const SIZES = { portrait: { width: 832, height: 1216 }, square: { width: 1024, height: 1024 }, landscape: { width: 1216, height: 832 } };
+
 app.post('/api/generate', async (req, res) => {
   try {
     const settings = await store.getSettings();
-    const { attributes, prompt, imagePaths, usedRefs } = await planGeneration(req.body);
-    const model = clean(req.body.model || settings.model, 100);
-    const size = clean(req.body.size || settings.size, 20);
-    const quality = clean(req.body.quality || settings.quality, 20);
+    const plan = await planGeneration(req.body, settings, false);
+    if (req.body.base?.characterId && req.body.base.instruction) {
+      plan.positive = joinTags([plan.positive, clean(req.body.base.instruction, 500)]);
+    }
+    const url = settings.comfyUrl;
     const n = Math.max(1, Math.min(4, Number(req.body.n) || 1));
-    const inputFidelity = req.body.inputFidelity ?? settings.inputFidelity;
-    const background = clean(req.body.background || 'auto', 20);
+    const size = SIZES[req.body.size] || null;
 
-    const images = await generateImages({
-      apiKey: settings.apiKey,
-      model,
-      prompt,
-      imagePaths,
-      size,
-      quality,
-      n,
-      inputFidelity,
-      background,
-    });
+    // Upload references (once per request).
+    const slotImages = {};
+    for (const sp of plan.slotPlan) {
+      const file = sp.file || (await getBlankImage());
+      slotImages[sp.nodeId] = await comfy.uploadImage(url, file);
+    }
+
+    // More Like This: the stage image becomes the starting point.
+    let img2img = null;
+    let base = null;
+    let stageGoon = false;
+    if (req.body.base?.characterId) {
+      const ch = db.characters.find((c) => c.id === req.body.base.characterId);
+      if (!ch) throw Object.assign(new Error('The picture on stage no longer exists.'), { status: 400 });
+      const denoise = Math.max(0.05, Math.min(1, Number(req.body.base.denoise) || settings.moreLikeDenoise || 0.55));
+      img2img = { image: await comfy.uploadImage(url, path.join(store.CHARS_DIR, ch.file), `stage-${ch.id}.png`), denoise };
+      base = { characterId: ch.id, denoise, tags: clean(req.body.base.instruction, 500) };
+      stageGoon = ch.bigGoon;
+    }
+
+    // Queue every variant first so ComfyUI can run them back to back.
+    const jobs = [];
+    for (let i = 0; i < n; i++) {
+      const seed = Math.floor(Math.random() * 2 ** 48);
+      const wf = applyToWorkflow(settings.workflow, {
+        positive: plan.positive,
+        negative: plan.negative,
+        seed,
+        size: img2img ? null : size,
+        slotImages,
+        numbers: plan.numbers,
+        img2img,
+      });
+      jobs.push({ seed, promptId: await comfy.queuePrompt(url, wf) });
+    }
 
     const created = [];
-    for (const buf of images) {
-      const id = store.newId();
-      const file = id + '.png';
-      await fs.writeFile(path.join(store.CHARS_DIR, file), buf);
-      const ch = {
-        id,
-        file,
-        name: clean(attributes.name, 80),
-        createdAt: Date.now(),
-        prompt,
-        attributes,
-        references: usedRefs,
-        base: req.body.base?.characterId ? { characterId: req.body.base.characterId, instruction: clean(req.body.base.instruction, 500) } : null,
-        settings: { model, size, quality, inputFidelity, background },
-        favorite: false,
-      };
-      db.characters.push(ch);
-      created.push(ch);
+    for (const job of jobs) {
+      const images = await comfy.waitForImages(url, job.promptId);
+      for (const im of images) {
+        const buf = await comfy.downloadImage(url, im);
+        const id = store.newId();
+        const file = id + (path.extname(im.filename) || '.png');
+        await fs.writeFile(path.join(store.CHARS_DIR, file), buf);
+        const ch = {
+          id,
+          file,
+          name: clean(plan.attributes.name, 80),
+          createdAt: Date.now(),
+          prompt: plan.positive,
+          negative: plan.negative,
+          attributes: plan.attributes,
+          references: plan.usedRefs,
+          slots: plan.slotPlan.map(({ file: _f, ...rest }) => rest),
+          base,
+          settings: { seed: job.seed, workflow: settings.workflowName, size: req.body.size || 'workflow' },
+          favorite: false,
+          bigGoon: plan.usedGoon || Boolean(stageGoon),
+        };
+        db.characters.push(ch);
+        created.push(ch);
+      }
     }
     await store.save();
     res.json(created);

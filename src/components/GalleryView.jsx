@@ -58,13 +58,16 @@ export default function GalleryView({ characters, setCharacters, onLoad, notify 
             <div className="modal-side">
               <h3>{open.name || 'Unnamed'}</h3>
               <div className="muted small">
-                {new Date(open.createdAt).toLocaleString()} · {open.settings?.model} · {open.settings?.quality}
+                {new Date(open.createdAt).toLocaleString()}
+                {open.settings?.seed != null && ` · seed ${open.settings.seed}`}
+                {open.base && ` · More Like This (change ${Math.round(open.base.denoise * 100)}%)`}
               </div>
               {open.references?.length > 0 && (
                 <div className="used-refs">
                   {open.references.map((r) => (
                     <span key={r.categoryId} className="chip static">
-                      {r.categoryName} · {r.imageIds.length} · {r.strength}
+                      {r.categoryName}
+                      {r.imageIds.length ? ` · ${r.imageIds.length} img · ${r.strength}` : ''}
                     </span>
                   ))}
                 </div>
@@ -88,7 +91,7 @@ export default function GalleryView({ characters, setCharacters, onLoad, notify 
               </div>
               <details>
                 <summary>Prompt sent</summary>
-                <pre className="prompt-box">{open.prompt}</pre>
+                <pre className="prompt-box">{open.negative ? `${open.prompt}\n\nNEGATIVE\n${open.negative}` : open.prompt}</pre>
               </details>
             </div>
           </div>
