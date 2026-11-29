@@ -1,5 +1,5 @@
 // The in-progress character lives in localStorage so a refresh doesn't lose it.
-const KEY = 'character-forge:draft:v1';
+const KEY = 'character-forge:draft:v2';
 
 export const emptyDraft = () => ({
   attributes: {
@@ -15,16 +15,16 @@ export const emptyDraft = () => ({
     eyes: '',
     outfit: '',
     palette: '',
-    pose: 'Standing, full body, facing the viewer',
+    pose: 'standing, looking at viewer',
     expression: '',
-    background: 'Plain neutral studio background',
+    background: 'simple background, white background',
     framing: 'Full body',
     extra: '',
     negative: '',
   },
   // { [categoryId]: { enabled, strength, imageIds: [] } }
   selections: {},
-  output: { size: '', quality: '', n: 1, background: 'auto' },
+  output: { size: 'portrait', n: 1 },
 });
 
 export function loadDraft() {
